@@ -1,11 +1,13 @@
-import cv2
-import time
-import os
 import numpy as np
 import onnxruntime as ort
-import mediapipe as mp
-from mediapipe.tasks import python
+import cv2
+import os
+from fastapi import FastAPI, Form, UploadFile, File, status
+from fastapi.responses import JSONResponse
+from ultralytics import YOLO
 
+
+app = FastAPI(title="FR-API")
 
 class AntiSpoof:
     def __init__(self,
@@ -101,6 +103,7 @@ class AntiSpoof:
             preds.append(pred)
         return preds
 
+
 class SwinV2AntiSpoof(AntiSpoof):
     def __init__(self, weights: str = None, model_img_size: int = 224):
         super().__init__(weights, model_img_size)
@@ -116,101 +119,80 @@ class SwinV2AntiSpoof(AntiSpoof):
         img = np.expand_dims(img, axis=0).astype(np.float32)
         return img
 
-# ==========================================================
+def get_faces(image):
+    image = cv2.resize(image, (640, 480))
+    result = model_face(image, conf=0.5, iou=0.5, device="cpu", verbose=False)
+    # result = insightface_app.get(image)
+    if len(result) == 0:
+        return False, None
+    
+    return True, result
+
+# Load Face Detection model
+model_face = YOLO("models/yolov8n-face.pt")
+
 # Load Anti Spoof model
 swinv2_model_path = os.path.join(os.getcwd(), "models/face-spoof-model-swinv2.onnx")
 swinv2_antispoof = SwinV2AntiSpoof(swinv2_model_path, model_img_size=224)
 
-# Initialize face detection module
-base_options = python.BaseOptions(
-    model_asset_path="models/blaze_face_short_range.tflite"
-)
-options = mp.tasks.vision.FaceDetectorOptions(
-    base_options=base_options,
-    min_detection_confidence=0.7
-)
-detector = mp.tasks.vision.FaceDetector.create_from_options(options)
 
-# Initialize video capture
-cap = cv2.VideoCapture(0)
+@app.get("/")
+def read_root():
+    message = f"Welcome to FR-API System"
+    return {"message": message}
 
-frame_count = 0
-start_time = time.time()
-fps = 0
+async def get_image(image: UploadFile):
+    try:
+        contents = await image.read()
+        image_bytes = np.frombuffer(contents, np.uint8)
+        image = cv2.imdecode(image_bytes, cv2.IMREAD_COLOR)
+        return image
+    except Exception as e:
+        return None
+    
+@app.post("/analytics/fr/face-liveness/v5", summary='One person in the frame')
+async def face_liveness_v4(image: UploadFile = File(...)):
+    image = await get_image(image)
+    if image is None:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"message": "Not valid image"})
 
-while True:
-    success, frame = cap.read()
-
-    # Calculate FPS
-    frame_count += 1
-    elapsed_time = time.time() - start_time
-
-    if elapsed_time >= 1.0:
-        fps = frame_count / elapsed_time
-        frame_count = 0
-        start_time = time.time()
-
-    # Detect face
-    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-
-    result = detector.detect(mp_image)
-    h, w, _ = frame.shape
+    has_face, results = get_faces(image)
+    if not has_face:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"message": "image face not detected"}
+        )
+    
+    # print(f"image datatype: {type(image)}")
+    # print(f"image shape: {image.shape}")
 
     face_crop = None
     best_area = 0
+    outputs = []
 
-    for detection in result.detections:
-        bbox = detection.bounding_box
-        x1 = bbox.origin_x
-        y1 = bbox.origin_y
-        x2 = x1 + bbox.width
-        y2 = y1 + bbox.height
+    for r in results:
+        for box in r.boxes:
+            x1, y1, x2, y2 = map(int, box.xyxy[0])
 
-        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        score = detection.categories[0].score
+            # Choose the largest face (means the closest one)
+            expand = 20
+            area = (x2 - x1) * (y2 - y1)
+            if area > best_area:
+                best_area = area
+                face_crop = image[y1: y2+expand, x1: x2+expand, :]
 
-        # Choose the largest face (means the closest one)
-        expand = 20
-        area = (x2 - x1) * (y2 - y1)
-        if area > best_area:
-            best_area = area
-            face_crop = frame[y1: y2+expand, x1: x2+expand, :]
+                # print(f"face_crop image datatype: {type(face_crop)}")
+                # print(f"face_crop image shape: {face_crop.shape}")
 
-        # Predict liveness
-        face_pred = swinv2_antispoof([face_crop])[0]
-        pred_class = int(np.argmax(face_pred))
-        confidence = float(face_pred[0][pred_class])
-        liveness = 'real' if pred_class == 0 else 'fake'
+                # Check "real" or "fake" face image
+                pred = swinv2_antispoof([face_crop])[0]
+                pred_class = int(np.argmax(pred))
 
-        cv2.putText(
-            frame,
-            # f"{score:.2f}",
-            f"{liveness}: {confidence:.2f}",
-            (x1, y1 - 10),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (0, 255, 0),
-            2
-        )
+                # Get liveness status and confidence score
+                liveness = "real" if pred_class == 0 else "fake"
+                confidence = float(pred[0][pred_class])
 
-    # Show cropped face window
-    if face_crop is not None and face_crop.size != 0:
-        face_crop_resized = cv2.resize(face_crop, (224, 224))
-        cv2.imshow("Detected Face (Crop)", face_crop_resized)
+                result = {"liveness": liveness, "confidence": f"{confidence:.8f}"}
+                outputs.append(result)
 
-    # Draw FPS text on frame
-    cv2.putText(
-        frame, f"FPS: {fps:.2f}", (20, 40), 
-        cv2.FONT_HERSHEY_COMPLEX, 1, (0, 255, 0), 
-        2
-    )
-
-    # Show camera window
-    cv2.imshow("Streaming", frame)
-    
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
-
-cap.release()
-cv2.destroyAllWindows()
+    return {"results": outputs}

@@ -1,3 +1,6 @@
 opencv-python
 mediapipe
 onnxruntime
+fastapi==0.115.12
+uvicorn[standard]
+python-multipart==0.0.20
